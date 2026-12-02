@@ -237,10 +237,15 @@ impl OpenVpnManager {
         // Clean up old socket if exists
         let _ = tokio::fs::remove_file(&self.socket_path).await;
 
+        // OpenVPN runs as root: only run configuration files from the trusted
+        // directory (see config::trusted_config_path).
+        let mut config = self.config.clone();
+        if let Some(ref path) = config.config_path {
+            config.config_path = Some(crate::config::trusted_config_path(path)?);
+        }
+
         // Build OpenVPN arguments
-        let args = self
-            .config
-            .build_openvpn_args(self.socket_path.to_str().unwrap());
+        let args = config.build_openvpn_args(self.socket_path.to_str().unwrap());
 
         info!("Starting OpenVPN with args: {:?}", args);
 
