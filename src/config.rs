@@ -333,7 +333,7 @@ fn get_string_dict(
 
         // Try to access as Dict<String, String> using Value
         let value: Value = v.clone().into();
-        info!("Converted to Value variant: {:?}", value);
+        tracing::debug!("Converted to Value variant: {:?}", value);
 
         // Try as Dict
         if let Value::Dict(dict_val) = &value {
@@ -348,7 +348,7 @@ fn get_string_dict(
         // Fallback: try parsing from string representation
         if result.is_empty() {
             let s = v.to_string();
-            info!("Trying string parse from: {}", s);
+            tracing::debug!("Trying string parse from: {}", s);
 
             // Format from NetworkManager is often "key = value, key2 = value2"
             // when converted to string
@@ -363,7 +363,7 @@ fn get_string_dict(
             }
         }
 
-        info!("Parsed vpn.data result: {:?}", result);
+        tracing::debug!("Parsed vpn.data result: {:?}", result);
 
         if result.is_empty() {
             None

@@ -204,7 +204,7 @@ impl VpnPlugin {
                 data.keys().collect::<Vec<_>>()
             );
             for (key, val) in data {
-                info!("    {}: {:?}", key, val);
+                debug!("    {}: {:?}", key, val);
             }
         }
 
