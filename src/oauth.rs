@@ -300,6 +300,13 @@ fn try_open_browser(url: &str) -> bool {
     // When running as root (NetworkManager service), we need to launch
     // the browser as the actual logged-in user with their display environment
 
+    // Local hardening: the URL comes from the VPN server; never hand other
+    // schemes (file:, custom handlers, ...) to xdg-open.
+    if !url.starts_with("https://") {
+        warn!("Refusing to open non-https login URL: {}", url);
+        return false;
+    }
+
     info!("Attempting to open browser for URL: {}", url);
 
     // Find the active graphical user (and their environment). This discovery is

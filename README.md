@@ -73,6 +73,17 @@ nmcli connection up "your-vpn-name"
 
 Your default browser will open for SSO authentication. After successful login, the VPN connection will be established automatically.
 
+### Using an OpenVPN configuration file directly
+
+Instead of importing, a connection can point at an `.ovpn` file with the `config` item, for example for options that NetworkManager's import doesn't carry over (such as `tls-crypt-v2`). OpenVPN runs as root, so the plugin only runs configuration files from `/etc/openvpn/client` that are owned by root and not writable by group or others:
+
+```bash
+sudo install -o root -g root -m 600 your-vpn-config.ovpn /etc/openvpn/client/
+nmcli connection add type vpn con-name "your-vpn-name" \
+      vpn-type org.freedesktop.NetworkManager.openvpn-sso \
+      vpn.data "config=/etc/openvpn/client/your-vpn-config.ovpn"
+```
+
 ### Setting your VPN username
 
 About once an hour the server renegotiates the connection, and OpenVPN sends the username together with the session token it got after the browser login. Some servers (for example [openvpn-auth-oauth2](https://github.com/jkroepke/openvpn-auth-oauth2) with the username taken from the SSO identity) only accept the token together with your real account name. Without a configured username the plugin sends the placeholder `oauth`. The server then rejects the token and the session ends about an hour after connecting with `auth-failure (auth-token)`.
@@ -91,7 +102,7 @@ In GNOME Settings, nm-connection-editor and the KDE Plasma network settings you 
 
 The VPN connection will appear in your system's network settings and can be activated from there. When connecting, your browser will open for authentication.
 
-The connection settings in GNOME Settings and nm-connection-editor show the plugin's own editor with the username, the configuration file and optional gateway, port and protocol overrides. Saving keeps any other settings of the connection, such as ones set with nmcli.
+The connection settings in GNOME Settings and nm-connection-editor show the plugin's own editor with the username, the configuration file and optional gateway, port and protocol overrides. Saving keeps any other settings of the connection, such as ones set with nmcli. A configuration file must be in `/etc/openvpn/client` (see [Using an OpenVPN configuration file directly](#using-an-openvpn-configuration-file-directly)).
 
 #### KDE Plasma
 

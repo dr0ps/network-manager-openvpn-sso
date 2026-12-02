@@ -196,7 +196,8 @@ impl ConnectionConfig {
             "--management-query-passwords".to_string(),
             "--management-hold".to_string(),
             "--script-security".to_string(),
-            "2".to_string(),
+            // Local hardening: no external scripts (the plugin needs none).
+            "1".to_string(),
             // The SSO flow starts with placeholder credentials answered via the
             // management interface. Without this, OpenVPN refuses to start when
             // the profile has neither auth-user-pass nor a client certificate.
@@ -239,6 +240,63 @@ impl ConnectionConfig {
     }
 }
 
+/// Directory that holds the OpenVPN configuration files this service runs.
+pub const TRUSTED_CONFIG_DIR: &str = "/etc/openvpn/client";
+
+/// Resolve and check the configuration file of a connection before OpenVPN
+/// runs it.
+///
+/// OpenVPN runs as root, and a configuration file can run scripts or load
+/// plugins. NetworkManager lets any active desktop user create a VPN
+/// connection (by default without a password), so the `config` path of a
+/// connection must not be trusted as is. Only files inside
+/// [`TRUSTED_CONFIG_DIR`] that are owned by root and not writable by group or
+/// others are accepted; the same applies to the directories in between.
+pub fn trusted_config_path(path: &std::path::Path) -> Result<PathBuf> {
+    check_config_path(path, std::path::Path::new(TRUSTED_CONFIG_DIR), 0)
+}
+
+fn check_config_path(
+    path: &std::path::Path,
+    trusted_dir: &std::path::Path,
+    owner_uid: u32,
+) -> Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| anyhow!("Cannot resolve OpenVPN config {}: {}", path.display(), e))?;
+    if !canonical.starts_with(trusted_dir) || canonical == trusted_dir {
+        return Err(anyhow!(
+            "OpenVPN config {} must be a file inside {}",
+            canonical.display(),
+            trusted_dir.display()
+        ));
+    }
+    // Check the file and every directory up to trusted_dir.
+    let mut current = Some(canonical.as_path());
+    while let Some(p) = current {
+        let meta =
+            std::fs::metadata(p).map_err(|e| anyhow!("Cannot read {}: {}", p.display(), e))?;
+        if meta.uid() != owner_uid || meta.mode() & 0o022 != 0 {
+            return Err(anyhow!(
+                "{} must be owned by root and not writable by group or others",
+                p.display()
+            ));
+        }
+        if p == trusted_dir {
+            break;
+        }
+        current = p.parent();
+    }
+    if !std::fs::metadata(&canonical)?.is_file() {
+        return Err(anyhow!(
+            "OpenVPN config {} is not a file",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
 fn get_string(dict: &HashMap<String, OwnedValue>, key: &str) -> Result<String> {
     dict.get(key)
         .ok_or_else(|| anyhow!("Missing key: {}", key))
@@ -275,7 +333,7 @@ fn get_string_dict(
 
         // Try to access as Dict<String, String> using Value
         let value: Value = v.clone().into();
-        info!("Converted to Value variant: {:?}", value);
+        tracing::debug!("Converted to Value variant: {:?}", value);
 
         // Try as Dict
         if let Value::Dict(dict_val) = &value {
@@ -290,7 +348,7 @@ fn get_string_dict(
         // Fallback: try parsing from string representation
         if result.is_empty() {
             let s = v.to_string();
-            info!("Trying string parse from: {}", s);
+            tracing::debug!("Trying string parse from: {}", s);
 
             // Format from NetworkManager is often "key = value, key2 = value2"
             // when converted to string
@@ -305,7 +363,7 @@ fn get_string_dict(
             }
         }
 
-        info!("Parsed vpn.data result: {:?}", result);
+        tracing::debug!("Parsed vpn.data result: {:?}", result);
 
         if result.is_empty() {
             None
@@ -356,6 +414,109 @@ mod tests {
         settings.insert("connection".to_string(), connection);
         settings.insert("vpn".to_string(), vpn);
         settings
+    }
+
+    /// A fresh directory for config path tests, owned by the test user.
+    fn config_test_dir(name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "nm-openvpn-sso-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn write_config(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, "client\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn current_uid(dir: &std::path::Path) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).unwrap().uid()
+    }
+
+    #[test]
+    fn check_config_path_accepts_protected_file_in_trusted_dir() {
+        let dir = config_test_dir("ok");
+        let file = dir.join("vpn.ovpn");
+        write_config(&file, 0o600);
+
+        let checked = check_config_path(&file, &dir, current_uid(&dir)).unwrap();
+        assert_eq!(checked, file);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_config_path_rejects_file_outside_trusted_dir() {
+        let dir = config_test_dir("outside");
+        let other = config_test_dir("outside-other");
+        let file = other.join("vpn.ovpn");
+        write_config(&file, 0o600);
+        let uid = current_uid(&dir);
+
+        assert!(check_config_path(&file, &dir, uid).is_err());
+        // ".." and symlinks are resolved before the check
+        let dotdot = dir
+            .join("..")
+            .join(other.file_name().unwrap())
+            .join("vpn.ovpn");
+        assert!(check_config_path(&dotdot, &dir, uid).is_err());
+        let link = dir.join("link.ovpn");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(check_config_path(&link, &dir, uid).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn check_config_path_rejects_writable_file_or_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = config_test_dir("writable");
+        let file = dir.join("vpn.ovpn");
+        let uid = current_uid(&dir);
+
+        write_config(&file, 0o664);
+        assert!(check_config_path(&file, &dir, uid).is_err());
+
+        write_config(&file, 0o600);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(check_config_path(&file, &dir, uid).is_err());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_config_path_rejects_wrong_owner_and_missing_file() {
+        let dir = config_test_dir("owner");
+        let file = dir.join("vpn.ovpn");
+        write_config(&file, 0o600);
+        let other_uid = current_uid(&dir).wrapping_add(1);
+
+        assert!(check_config_path(&file, &dir, other_uid).is_err());
+        assert!(check_config_path(&dir.join("missing.ovpn"), &dir, current_uid(&dir)).is_err());
+        assert!(check_config_path(&dir, &dir, current_uid(&dir)).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trusted_config_path_rejects_untrusted_locations() {
+        for path in ["/tmp", "/etc/passwd", "/etc/openvpn/client/../../passwd"] {
+            assert!(
+                trusted_config_path(std::path::Path::new(path)).is_err(),
+                "{path} should be rejected"
+            );
+        }
     }
 
     #[test]
