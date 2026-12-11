@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -57,8 +57,9 @@ pub enum VpnState {
 pub struct VpnConfig {
     /// Tunnel device (`dev`)
     pub tun_device: Option<String>,
-    /// Public address of the VPN server (`trusted_ip`)
-    pub external_gateway: Option<Ipv4Addr>,
+    /// Public address of the VPN server (`trusted_ip`, or `trusted_ip6` when
+    /// OpenVPN reached the server over IPv6)
+    pub external_gateway: Option<IpAddr>,
     /// Our address inside the tunnel (`ifconfig_local`)
     pub local_ip: Option<Ipv4Addr>,
     /// Peer address for point-to-point topologies (`ifconfig_remote`)
@@ -162,7 +163,9 @@ impl VpnConfig {
 
         Self {
             tun_device,
-            external_gateway: ip("trusted_ip").or_else(|| ip("remote_1")),
+            external_gateway: ["trusted_ip", "trusted_ip6", "remote_1"]
+                .iter()
+                .find_map(|name| env.get(*name).and_then(|v| v.parse::<IpAddr>().ok())),
             local_ip,
             ptp,
             prefix,
@@ -1059,6 +1062,24 @@ mod tests {
     }
 
     #[test]
+    fn from_openvpn_env_ipv6_server_address() {
+        // OpenVPN reached the server over IPv6: it sets trusted_ip6, not
+        // trusted_ip, and remote_1 holds the host name.
+        let config = VpnConfig::from_openvpn_env(&env(&[
+            ("dev", "tun0"),
+            ("remote_1", "vpn.example.com"),
+            ("trusted_ip6", "2001:db8::4"),
+            ("ifconfig_local", "10.12.12.15"),
+            ("ifconfig_netmask", "255.255.255.128"),
+        ]));
+
+        assert_eq!(
+            config.external_gateway,
+            Some("2001:db8::4".parse::<IpAddr>().unwrap())
+        );
+    }
+
+    #[test]
     fn from_openvpn_env_net30_topology_with_routes_and_dns() {
         let config = VpnConfig::from_openvpn_env(&env(&[
             ("dev", "tun0"),
@@ -1084,7 +1105,7 @@ mod tests {
         ]));
 
         assert_eq!(config.tun_device.as_deref(), Some("tun0"));
-        assert_eq!(config.external_gateway, Some(ip("80.150.73.4")));
+        assert_eq!(config.external_gateway, Some(ip("80.150.73.4").into()));
         assert_eq!(config.local_ip, Some(ip("10.20.93.66")));
         assert_eq!(config.ptp, Some(ip("10.20.93.65")));
         assert_eq!(config.prefix, Some(32));
