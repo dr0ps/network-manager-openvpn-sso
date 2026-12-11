@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
@@ -442,9 +442,17 @@ fn build_config(vpn_config: &VpnConfig) -> HashMap<&'static str, Value<'static>>
     config.insert("tundev", Value::new(tundev));
 
     // Public address of the VPN server; NetworkManager keeps it routed outside
-    // the tunnel.
-    if let Some(gateway) = vpn_config.external_gateway {
-        config.insert("gateway", Value::new(nm_ip4(gateway)));
+    // the tunnel. NetworkManager takes an IPv4 address as a u32 and an IPv6
+    // address as 16 bytes (like nm-openvpn-service-openvpn-helper), and fails
+    // the connection when the key is missing.
+    match vpn_config.external_gateway {
+        Some(IpAddr::V4(gateway)) => {
+            config.insert("gateway", Value::new(nm_ip4(gateway)));
+        }
+        Some(IpAddr::V6(gateway)) => {
+            config.insert("gateway", Value::new(gateway.octets().to_vec()));
+        }
+        None => warn!("No VPN server address to send to NetworkManager"),
     }
     if let Some(mtu) = vpn_config.mtu {
         config.insert("mtu", Value::new(mtu));
@@ -591,7 +599,7 @@ mod tests {
     fn sample_config() -> VpnConfig {
         VpnConfig {
             tun_device: Some("tun0".to_string()),
-            external_gateway: Some(ip("80.150.73.4")),
+            external_gateway: Some(ip("80.150.73.4").into()),
             local_ip: Some(ip("10.20.93.66")),
             ptp: Some(ip("10.20.93.65")),
             prefix: Some(32),
@@ -624,6 +632,18 @@ mod tests {
         assert_eq!(config["gateway"], Value::new(nm_ip4(ip("80.150.73.4"))));
         assert_eq!(config["mtu"], Value::new(1500u32));
         assert_eq!(config["has-ip4"], Value::new(true));
+    }
+
+    #[test]
+    fn build_config_sends_ipv6_server_address_as_bytes() {
+        let server: std::net::Ipv6Addr = "2001:db8::4".parse().unwrap();
+        let vpn_config = VpnConfig {
+            external_gateway: Some(server.into()),
+            ..sample_config()
+        };
+        let config = build_config(&vpn_config);
+
+        assert_eq!(config["gateway"], Value::new(server.octets().to_vec()));
     }
 
     #[test]
